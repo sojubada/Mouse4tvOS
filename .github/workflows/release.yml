@@ -1,0 +1,221 @@
+name: release
+
+# Builds everything a user needs from source and publishes it as a release:
+#   - x1bridge-merged.bin                   (ESP32-C3 firmware, flash at 0x0)
+#   - X1BridgeTool-mac-intel.dmg            (macOS, Intel; runs on Apple Silicon via Rosetta)
+#   - X1BridgeTool-mac-apple-silicon.dmg    (macOS, Apple Silicon)
+#   - X1BridgeTool.exe                      (Windows, no install)
+#   - AGENT_GUIDE.md                        (the integration guide)
+#
+# No toolchain is installed locally for any of this — the whole point is that the
+# Mac in this project cannot host Xcode or ESP-IDF (SSD capacity).
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish a release (otherwise artifacts only)'
+        type: boolean
+        default: true
+      version:
+        description: 'Display version (tag is v<version>)'
+        required: false
+        default: '1.0.0'
+  push:
+    paths:
+      - 'firmware/**'
+      - 'tools/**'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build x1bridge (ESP-IDF v5.4 / esp32c3)
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.4
+          target: esp32c3
+          path: 'firmware/x1bridge'
+          # merge-bin runs inside the build directory; prefixing the output with
+          # build/ would produce build/build/.
+          command: 'idf.py build && idf.py merge-bin -o x1bridge-merged.bin'
+
+      - name: Collect
+        run: |
+          set -eu
+          mkdir -p fw
+          cp firmware/x1bridge/build/x1bridge-merged.bin fw/
+          {
+            echo "x1bridge-merged.bin -> offset 0x0 (bootloader + partition table + app)"
+            echo "chip: esp32c3, flash: 4MB, mode: dio"
+          } > fw/FLASH.txt
+          ls -la fw
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: fw/
+          if-no-files-found: error
+
+  macos:
+    needs: firmware
+    # Two architectures, built separately: PyInstaller only emits a binary for the
+    # architecture it runs on, and an Apple Silicon build reports "not supported"
+    # on an Intel Mac. The Intel result runs on both, so it is the safe default.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: intel
+          - runner: macos-15
+            arch: apple-silicon
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: tools/bridgetool/firmware
+
+      - name: Install deps
+        working-directory: tools/bridgetool
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Build .app
+        working-directory: tools/bridgetool
+        run: |
+          set -eu
+          echo "runner architecture: $(uname -m)"
+          pyinstaller --noconfirm --clean --windowed \
+            --name "X1 Bridge Tool" \
+            --osx-bundle-identifier io.github.sojubada.x1bridgetool \
+            --collect-all esptool \
+            --collect-all serial \
+            --add-data "firmware/x1bridge-merged.bin:firmware" \
+            bridgetool.py
+          # Apple Silicon refuses to run an unsigned binary at all. With no
+          # developer certificate, ad-hoc signing is what is available.
+          codesign --force --deep --sign - "dist/X1 Bridge Tool.app"
+          codesign --verify --verbose=2 "dist/X1 Bridge Tool.app" || true
+          lipo -archs "dist/X1 Bridge Tool.app/Contents/MacOS/X1 Bridge Tool"
+
+      - name: Make .dmg
+        working-directory: tools/bridgetool
+        run: |
+          set -eu
+          mkdir -p dmgroot
+          cp -R "dist/X1 Bridge Tool.app" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          cp ../../docs/BRIDGE_SETUP.md "dmgroot/README.md" 2>/dev/null || true
+          hdiutil create -volname "X1 Bridge Tool" -srcfolder dmgroot \
+            -ov -format UDZO "X1BridgeTool-mac-${{ matrix.arch }}.dmg"
+          ls -la X1BridgeTool-mac-${{ matrix.arch }}.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X1BridgeTool-mac-${{ matrix.arch }}
+          path: tools/bridgetool/X1BridgeTool-mac-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: firmware
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: tools/bridgetool/firmware
+
+      - name: Install deps
+        working-directory: tools/bridgetool
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Build .exe
+        working-directory: tools/bridgetool
+        run: |
+          pyinstaller --noconfirm --clean --onefile --noconsole `
+            --name "X1BridgeTool" `
+            --collect-all esptool `
+            --collect-all serial `
+            --add-data "firmware/x1bridge-merged.bin;firmware" `
+            bridgetool.py
+          dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X1BridgeTool-win
+          path: tools/bridgetool/dist/X1BridgeTool.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [firmware, macos, windows]
+    if: ${{ inputs.release }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Stage assets
+        run: |
+          set -eu
+          mkdir -p out
+          cp dl/firmware/x1bridge-merged.bin out/
+          cp dl/X1BridgeTool-mac-intel/X1BridgeTool-mac-intel.dmg out/
+          cp dl/X1BridgeTool-mac-apple-silicon/X1BridgeTool-mac-apple-silicon.dmg out/
+          cp dl/X1BridgeTool-win/X1BridgeTool.exe out/
+          cp AGENT_GUIDE.md out/
+          ls -la out
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          V="${{ inputs.version != '' && inputs.version || '1.0.0' }}"
+          TAG="v$V"
+          # If the tag already exists, suffix the build number rather than failing.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="v$V-b${{ github.run_number }}"
+          fi
+          cat > /tmp/notes.md <<'NOTES'
+          Mouse support for Apple TV apps through an ESP32-C3 bridge.
+
+          **Set a board up from scratch:** download the tool for your platform and
+          press *Install firmware* — the firmware is bundled inside it. The bare
+          `.bin` is here for the browser flasher (esptool-js), flashed at offset `0x0`.
+
+          | File | Use |
+          |---|---|
+          | `X1BridgeTool-mac-intel.dmg` | macOS, Intel. Also runs on Apple Silicon under Rosetta — take this one if unsure. |
+          | `X1BridgeTool-mac-apple-silicon.dmg` | macOS, Apple Silicon. |
+          | `X1BridgeTool.exe` | Windows, no installation. |
+          | `x1bridge-merged.bin` | Flash at `0x0` (bootloader + partition table + app). |
+          | `AGENT_GUIDE.md` | App-side integration guide. |
+
+          Both desktop builds are unsigned: on macOS open with right-click → Open the
+          first time; on Windows choose More info → Run anyway.
+
+          App-side integration is in `AGENT_GUIDE.md`; board setup, LED codes and
+          mouse re-pairing are in `docs/BRIDGE_SETUP.md`.
+          NOTES
+          gh release create "$TAG" out/* \
+            --title "Mouse4tvOS $V" --notes-file /tmp/notes.md
